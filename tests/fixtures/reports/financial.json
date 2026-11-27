@@ -1,0 +1,23 @@
+[
+  {
+    "symbol": "FPT",
+    "sector": "technology",
+    "data": "revenue:200;pretax_profit:40;technology_revenue:140",
+    "kind": "earnings",
+    "scope": "consolidated"
+  },
+  {
+    "symbol": "HPG",
+    "sector": "steel",
+    "data": "revenue:300;net_profit:30;steel_output:2,5;inventory:55;operating_cash:22",
+    "kind": "earnings",
+    "scope": "consolidated"
+  },
+  {
+    "symbol": "ACB",
+    "sector": "banking",
+    "data": "net_interest_income:12;avg_earning_assets:400;demand_deposits:60;deposits:200;npl:3;loans:150;provision:4;prior_loans:125;net_profit:8;avg_assets:500;avg_equity:70",
+    "kind": "financial",
+    "scope": "consolidated"
+  }
+]

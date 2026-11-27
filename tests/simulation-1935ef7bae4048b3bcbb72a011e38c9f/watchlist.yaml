@@ -1,0 +1,10 @@
+- symbol: FPT
+  exchange: HOSE
+  enabled: true
+  priority: high
+  group: tech
+- symbol: ACV
+  exchange: UPCOM
+  enabled: true
+  priority: high
+  group: aviation

@@ -1,0 +1,17 @@
+[application]
+timezone = "Asia/Ho_Chi_Minh"
+watchlist = "watchlist.yaml"
+database = "market.sqlite3"
+log_level = "INFO"
+TRADING_ENABLED = false
+
+[monitoring]
+analysis_window_days = 7
+history_lookback_sessions = 200
+closed_candles_only = true
+auto_update_enabled = true
+
+[providers]
+dnse = false
+ssi = false
+vnstock = false

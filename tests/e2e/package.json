@@ -1,0 +1,7 @@
+{
+  "name": "bot-trend-e2e",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.66.0-alpha-2026-11-18"
+  }
+}

@@ -4,3 +4,11 @@
 .venv/
 __pycache__/
 reports/private/
+reports/charts/
+*.financial.sqlite3*
+*.analyst.sqlite3*
+config/valuation-facts.json
+config/runtime.toml
+tests/e2e/node_modules/
+*.log
+playwright/.auth/
