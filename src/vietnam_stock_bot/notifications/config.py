@@ -16,7 +16,7 @@ class TelegramSettings:
     enabled: bool
     token: str = field(repr=False)
     chat_id: int | None = field(repr=False)
-    assistant_user_id: int | None = field(repr=False)
+    assistant_user_id: int | None = field(default=None, repr=False)
 
     def status(self) -> dict:
         return {

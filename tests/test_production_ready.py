@@ -27,7 +27,8 @@ def message(command="/market", **changes):
     {"date": 1},
 ])
 def test_rejects_unverified_message(changes):
-    assert assistant.authorized(message(**changes),123,123,NOW) is None
+    text, reason = assistant.authorized(message(**changes),123,123,NOW)
+    assert text is None and reason
 
 
 @pytest.fixture

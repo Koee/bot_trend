@@ -8,6 +8,7 @@ from math import isfinite
 from ..history import MARKET_TZ
 
 TITLES = {
+    "assistant_reply": "Trợ lý cổ phiếu",
     "test": "Kiểm tra Telegram",
     "market_overview": "Tổng quan thị trường",
     "watchlist_summary": "Tóm tắt Watchlist",
@@ -21,13 +22,14 @@ TITLES = {
     "ai_analysis": "Giải thích bằng AI",
     "system_health": "Trạng thái hệ thống",
     "daily_summary": "Báo cáo cuối phiên",
+    "local_market_digest": "Bản tin thị trường theo dữ kiện đã đối chiếu",
     "data_quality": "Sức khỏe dữ liệu Watchlist",
     "provider_connection": "Trạng thái nguồn dữ liệu",
 }
 
 DELIVERABLE = {
     "test", "market_overview", "watchlist_summary", "system_health",
-    "daily_summary", "data_quality", "provider_connection", "assistant_reply",
+    "daily_summary", "data_quality", "provider_connection", "assistant_reply", "local_market_digest",
 }
 
 

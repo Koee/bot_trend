@@ -28,7 +28,7 @@ def recipient_key(chat_id: int) -> str:
 
 
 def send_notice(
-    settings: TelegramSettings, path: Path, notice: Notice, *, event_key: str | None = None,
+    settings: TelegramSettings, path: Path, notice: Notice, *, event_key: str | None = None, reply_markup=None,
 ) -> str:
     require_telegram(settings, recipient=True)
     if notice.kind not in DELIVERABLE:
@@ -39,18 +39,23 @@ def send_notice(
         raise ValueError("Only MOCK market overview may be delivered")
     if notice.kind == "daily_summary" and (notice.source, notice.data_status) != ("MOCK", "MOCK"):
         raise ValueError("Only MOCK daily reports may be delivered")
+    if notice.kind == "local_market_digest" and (
+        (notice.source, notice.data_status) != ("LOCAL", "LOCAL") or not event_key
+    ):
+        raise ValueError("Local market digest requires a stable report event key")
     if notice.kind in {"data_quality", "provider_connection"} and (
         event_key is None or notice.source not in {"LOCAL", "MOCK"}
     ):
         raise ValueError("Monitoring alerts require a local transition event")
     message = format_html_notice(notice)
     day = notice.observed_at.astimezone(MARKET_TZ).date().isoformat()
+    options = {"reply_markup": reply_markup} if reply_markup else {}
     return _deliver(settings, path, notice.kind, event_key if event_key is not None else day,
-                    lambda client, chat: client.send_message(chat, message, parse_mode="HTML"))
+                    lambda client, chat: client.send_message(chat, message, parse_mode="HTML", **options))
 
 
 def send_chart(settings: TelegramSettings, path: Path, report: dict, png: bytes, caption: str,
-               *, kind: str, event_key: str) -> str:
+               *, kind: str, event_key: str, reply_markup=None) -> str:
     require_telegram(settings, recipient=True)
     if (kind not in {"stock_chart", "backtest_chart", "trade_chart"} or report.get("source") != "MOCK"
             or report.get("data_status", report.get("status")) not in {"MOCK", "INCOMPLETE"}):
@@ -61,7 +66,8 @@ def send_chart(settings: TelegramSettings, path: Path, report: dict, png: bytes,
     width, height = (int.from_bytes(png[start:start + 4], "big") for start in (16, 20))
     if not min(width, height) or width + height > 10000 or max(width, height) > 20 * min(width, height):
         raise ValueError("Invalid Telegram photo dimensions")
-    return _deliver(settings, path, kind, event_key, lambda client, chat: client.send_photo(chat, png, caption))
+    options = {"reply_markup": reply_markup} if reply_markup else {}
+    return _deliver(settings, path, kind, event_key, lambda client, chat: client.send_photo(chat, png, caption, **options))
 
 
 def _deliver(settings, path, kind, event_key, send):

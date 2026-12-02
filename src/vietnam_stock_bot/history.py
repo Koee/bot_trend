@@ -2,6 +2,7 @@
 
 import sqlite3
 from dataclasses import dataclass
+import json
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterable, Protocol
@@ -100,6 +101,7 @@ def ingest_daily_history(
     end: date,
     price_basis: str,
     expected_sessions: set[date] | None = None,
+    import_manifest: tuple[str, dict] | None = None,
 ) -> IngestionResult:
     if start > end:
         raise ValueError("Start date must be on or before end date")
@@ -125,12 +127,23 @@ def ingest_daily_history(
             raise ValueError(f"Unexpected trading session: {bar.session_date}")
         seen.add(bar.session_date)
 
+    missing = tuple(sorted((expected_sessions or set()) - seen))
+    if import_manifest is not None and (missing or not bars):
+        raise ValueError("CSV_HISTORY_INCOMPLETE: " + ", ".join(day.isoformat() for day in missing))
+
     inserted = revised = unchanged = 0
     connection = sqlite3.connect(database)
     try:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(SCHEMA)
+            if import_manifest is not None:
+                digest, manifest = import_manifest
+                connection.execute("""CREATE TABLE IF NOT EXISTS history_csv_imports (
+                    digest TEXT PRIMARY KEY, manifest TEXT NOT NULL, imported_at_utc TEXT NOT NULL
+                ) STRICT""")
+                connection.execute("INSERT OR IGNORE INTO history_csv_imports VALUES (?, ?, ?)",
+                                   (digest, json.dumps(manifest, ensure_ascii=False), received_at.isoformat()))
             for bar in bars:
                 key = (source, exchange, symbol, price_basis, bar.session_date.isoformat())
                 values = (
@@ -158,5 +171,4 @@ def ingest_daily_history(
     finally:
         connection.close()
 
-    missing = tuple(sorted((expected_sessions or set()) - seen))
     return IngestionResult(len(bars), inserted, revised, unchanged, missing)

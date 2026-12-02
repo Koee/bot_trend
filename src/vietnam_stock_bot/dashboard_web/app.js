@@ -222,6 +222,14 @@ function stock(report){
     ["Xu hướng",({UP:"Tăng",DOWN:"Giảm",SIDEWAYS:"Đi ngang"})[latest.trend]||"—"],
     ["Volume Ratio",fmt(latest.volume_ratio,2)],["Hỗ trợ",fmt(latest.support20_vnd)],["Kháng cự",fmt(latest.resistance20_vnd)]]),
     panel("Nến và khối lượng · "+report.mode,options,graph.wrapper),
+    panel("Chỉ báo D1 · "+report.mode,table(["Chỉ báo","Giá trị"],[
+      ["EMA20",fmt(latest.ema20,2)],["EMA50",fmt(latest.ema50,2)],["EMA200",fmt(latest.ema200,2)],
+      ["RSI14",fmt(latest.rsi14,2)],["MACD / tín hiệu / histogram",
+        [latest.macd,latest.macd_signal,latest.macd_histogram].map(value=>fmt(value,2)).join(" · ")],
+      ["ATR14 (VND)",fmt(latest.atr14_vnd,2)],["OBV (cổ phiếu)",fmt(latest.obv_shares)],
+      ["Biến động 20 phiên, năm hóa",pct(latest.volatility20_pct)],["Drawdown từ đỉnh trong cửa sổ",pct(latest.drawdown_pct)],
+      ["Sức mạnh tương đối 20 phiên",latest.relative_strength20_pct==null?"Chờ benchmark cùng phiên và cơ sở":pct(latest.relative_strength20_pct)],
+    ])),
     panel(report.mode==="MOCK"?"Tín hiệu mô phỏng":"Điều kiện theo quy tắc kỹ thuật",badge(signal?.kind||report.status),
       el("p","Chiến lược · "+report.rule_version),
       ...((signal?.reasons||[]).map(code=>el("p",code+" · "+(report.reasons[code]||code)))))];
@@ -319,7 +327,49 @@ function financial(report){
     panel("Telegram Preview · Tài chính",notice(report.telegram_preview))
   ];
 }
-function analyst(report){
+const coverageStatus = value => ({
+  EXTRACTED:"Đã có dữ liệu",NO_SOURCE:"Chưa có nguồn đăng ký",NOT_COLLECTED:"Chưa thu thập",
+  EARNINGS_ONLY:"Có công bố kết quả",
+  STANDALONE_ONLY:"Có báo cáo riêng lẻ",
+  CONNECTION_ERROR:"Lỗi kết nối",PARSER_ERROR:"Lỗi trích xuất",PERMISSION_BLOCKED:"Chờ xác nhận quyền",
+  CONTRACT_BLOCKED:"DNSE đang khóa",MISSING_MARKET_PRICE:"Thiếu giá",INCOMPATIBLE_BASIS:"Khác cơ sở",
+  STALE_MARKET_PRICE:"Giá quá hạn",
+  NO_APPROVED_EVIDENCE:"Chưa có dữ kiện được phép gửi",
+  NO_RECENT_NEWS:"Chưa có tin đã đối chiếu trong kỳ",
+  SOURCE_NOT_CONFIGURED:"Chưa đăng ký nguồn tin",
+  SOURCE_PERMISSION_PENDING:"Nguồn tin chờ xác nhận quyền",
+  SOURCE_TLS_ERROR:"Lỗi TLS nguồn tin",
+  SOURCE_TRANSPORT_ERROR:"Lỗi truy cập nguồn tin",
+  PARTIAL_COVERAGE:"Có thống kê theo kỳ",
+  OFFICIAL_SESSION_SNAPSHOT:"Phiên đóng gần nhất theo lịch",
+  HISTORICAL_SESSION_SNAPSHOT:"Phiên tham chiếu đã qua",
+  OFFICIAL_PERIOD_STATISTIC:"Thống kê theo kỳ",
+  NO_VERIFIED_CURRENT_VALUE:"Chưa có số liệu đã đối chiếu",
+  VERIFIED_INPUTS:"Đã xác minh",AVAILABLE:"Có dữ liệu",NO_DATA:"Chưa có dữ liệu",
+}[value] ?? value);
+function coverageGrid(rows){
+  const permissions = {
+    local_reviewed_facts:"Dữ kiện đối chiếu dùng cục bộ",personal_noncommercial:"Cá nhân, phi thương mại",
+    pending:"Chờ xác nhận quyền",reference_only:"Chỉ tham chiếu",unrecorded:"Chưa ghi nhận quyền",
+  };
+  return table(["Mã","Báo cáo","Chỉ tiêu tài chính","Giá","Định giá","Tin","Kỹ thuật","Gemini",
+    "Kỳ mới nhất","Cập nhật","Dữ liệu cần bổ sung"],
+    rows.map(row=>{
+      const missing=row.metrics.filter(metric=>metric.value===null);
+      const details=add(el("details"),el("summary",missing.length+" chỉ tiêu"),
+        ...missing.map(metric=>el("p",metric.label+" · "+metric.reason_text+
+          (metric.required_labels?.length ? " · Cần "+metric.required_labels.join(", ") : ""))),
+        ...row.sources.map(item=>add(el("p"),reportLink(item.url,item.title || "Nguồn"),
+          el("span"," · "+coverageStatus(item.status)+(item.permission ? " · "+(permissions[item.permission] ?? item.permission) : "")),
+          ...(item.policy ? [reportLink(item.policy," · Điều khoản")] : []))));
+      return [row.symbol+" · "+row.exchange,coverageStatus(row.financial_document_status || row.financial_status),row.covered+"/"+row.expected,
+        coverageStatus(row.price_status),coverageStatus(row.valuation_status),coverageStatus(row.news_status),
+        coverageStatus(row.technical_status),coverageStatus(row.gemini_eligibility),
+        row.latest_period ? date(row.latest_period) : row.standalone_period ? date(row.standalone_period)+" · riêng lẻ" : date(null),
+        time(row.latest_update),details];
+    }));
+}
+function analyst(report, coverage){
   const labels={summary:"Tóm tắt",technical:"Kỹ thuật",valuation:"Định giá",financial:"Tài chính",news:"Tin tức",
     context:"Bối cảnh",positive:"Yếu tố tích cực",negative:"Yếu tố tiêu cực",risks:"Rủi ro",
     watch:"Điều kiện quan sát",bull:"Kịch bản tích cực",neutral:"Kịch bản trung tính",bear:"Kịch bản tiêu cực"};
@@ -327,14 +377,15 @@ function analyst(report){
   question.maxLength=300;
   const response=el("div");
   const priority=el("div");
-  const research=button("So độ phủ Watchlist",async()=>{
+  const research=button("Kiểm tra điều kiện xếp hạng",async()=>{
     research.disabled=true;
     try{
-      const result=await api("analyst",{research:"1",days:ui.days,as_of:report.as_of});
-      priority.replaceChildren(el("p","Điểm đếm các lớp có bằng chứng"),table(
-        ["Mã","Tin đã đọc","Tài chính","P/E đủ đầu vào","Điểm"],
-        result.rows.map(row=>[row.symbol,row.verified_news,row.financial?"Có":"—",
-          row.valuation_complete?"Có":"—",row.score])));
+      const result=await api("analyst",{opportunity:"1",days:ui.days,as_of:report.as_of});
+      const dimensions={technical:"Kỹ thuật",valuation:"Định giá",financial:"Tài chính",news:"Tin",
+        market_context:"Bối cảnh",liquidity:"Thanh khoản",comparability:"Nhóm so sánh"};
+      priority.replaceChildren(table(["Mã","Trạng thái","Điều kiện còn thiếu"],
+        result.rows.map(row=>[row.symbol,row.status==="NOT_RANKABLE"?"Chưa đủ điều kiện":"Đã kiểm tra offline",
+          Object.keys(row.reasons).map(key=>dimensions[key]||key).join(", ")])));
     }catch(error){priority.replaceChildren(el("p",error.message,"warning"));}
     finally{research.disabled=false;}
   });
@@ -350,18 +401,31 @@ function analyst(report){
     finally{ask.disabled=false;}
   });
   return [
+    panel("Độ phủ dữ liệu Watchlist",coverageGrid(coverage.rows)),
     panel("Độ phủ dữ liệu · "+report.symbol,el("p",time(report.as_of)),
-      table(["Lớp dữ liệu","Trạng thái"],Object.entries(report.data_completeness))),
-    panel("Tin đã thu thập",...report.news.map(row=>add(el("article"),el("h3",row.title),
+      table(["Lớp dữ liệu","Trạng thái"],[
+        ["Tin",coverageStatus(report.data_completeness.news)],
+        ["Tài chính",coverageStatus(report.coverage.financial_status)],
+        ["Định giá",coverageStatus(report.coverage.valuation_status)],
+        ["Bối cảnh thị trường",coverageStatus(report.data_completeness.market_context)],
+      ])),
+    panel("Tin đã thu thập",el("p",coverageStatus(report.data_completeness.news)),...report.news.map(row=>add(el("article"),el("h3",row.title),
       el("p",row.summary||"Chưa có tóm tắt nội dung đã rà soát."),
       el("p",time(row.published_at)+" · "+row.verification_status+" · "+row.potential_impact),
       el("p",row.evidence_reference.anchor?"Cụm từ đối chiếu · "+row.evidence_reference.anchor:null),
-      reportLink(row.url,"Nguồn công bố"),el("p",row.attribution)))),
-    panel("Định giá",table(["Chỉ tiêu","Giá trị","Trạng thái"],report.valuation.metrics.map(m=>[m.code,m.value,m.status]))),
-    panel("Bối cảnh thị trường · Độ phủ một phần",table(["Chỉ tiêu","Giá trị","Trạng thái","Nguồn"],
-      report.market_context.rows.map(row=>[row.code,row.value,row.status,reportLink(row.url,"Nguồn tham chiếu")]))),
+      reportLink(row.url,"Nguồn công bố"),el("p",row.attribution))),
+      ...report.news_diagnostics.sources.map(row=>add(el("p"),reportLink(row.url,
+        row.kind==="news_index" ? "Danh mục công bố" : "Bài đã đăng ký"),
+        ...(row.permission==="pending" ? [el("span"," · Chờ xác nhận quyền thu thập")] : [])))),
+    panel("Tài chính và định giá · "+report.company,table(["Chỉ tiêu","Giá trị","Kỳ / cơ sở","Giới hạn dữ liệu"],
+      [...report.coverage.metrics].sort((a,b)=>Number(a.value===null)-Number(b.value===null))
+        .map(m=>[m.label,m.value===null?"—":fmt(Number(m.value),2)+(m.unit?" "+m.unit:""),
+          [m.period_type,m.period].filter(Boolean).join(" · "),m.reason_text]))),
+    panel("Bối cảnh thị trường",table(["Chỉ tiêu","Giá trị","Kỳ","Công bố","Trạng thái","Nguồn"],
+      report.market_context.rows.map(row=>[row.code,row.value,row.period,row.published_date,coverageStatus(row.status),
+        reportLink(row.url,"Nguồn tham chiếu")]))),
     panel("Hỏi đáp cổ phiếu",controls(questionLabel,ask),response),
-    panel("Ưu tiên rà soát",research,priority),
+    panel("Điều kiện nghiên cứu",research,priority),
     panel("AI Analyst · "+report.mode,...Object.entries(report.analysis).map(([k,v])=>
       add(el("div"),el("h3",labels[k]||k),el("p",v)))),
     panel("Nguồn tham chiếu",...report.source_refs.map(url=>add(el("p"),reportLink(url,url)))),
@@ -374,7 +438,7 @@ function analyst(report){
       ["Token hôm nay", report.ai_usage.tokens_today],
       ["Cache", report.ai_usage.cache],
       ["Cache hit hôm nay", report.ai_usage.cache_hits_today],
-      ["Reset quota giờ Việt Nam", report.ai_usage.quota_reset_vietnam ? localTime(report.ai_usage.quota_reset_vietnam) : null],
+      ["Reset quota giờ Việt Nam", report.ai_usage.quota_reset_vietnam ? time(report.ai_usage.quota_reset_vietnam) : null],
       ["Quyền dữ liệu", report.ai_usage.data_permission],
       ["Phân tích thành công gần nhất", report.ai_usage.last_successful_analysis],
       ["Dự phòng USD", report.ai_usage.reserved_usd],
@@ -397,8 +461,10 @@ async function render(){
     if(current!==ui.request)return;
     ui.days ||= meta.days;
     if(!symbols(watch.entries).includes(ui.symbol))ui.symbol=symbols(watch.entries).find(x=>x==="FPT")||symbols(watch.entries)[0]||"";
-    document.querySelector(".badges span").textContent="MOCK";
-    $("contract").textContent=meta.contract;$("stamp").textContent="Giờ Việt Nam · "+time(meta.now)+" · Nguồn D1 MOCK";
+    const issuer = screen==="analyst" || (screen==="financial" && !ui.financialMock);
+    document.querySelector(".badges span").textContent=issuer?"CÔNG BỐ DOANH NGHIỆP":"MOCK";
+    $("contract").textContent=meta.contract;
+    $("stamp").textContent="Giờ Việt Nam · "+time(meta.now)+(issuer?" · Dữ liệu công bố đã lưu":" · Nguồn D1 MOCK");
     const target=$("view");target.replaceChildren();
     const changeDays=x=>{ui.days=Number(x);render();};
     const changeSymbol=x=>{ui.symbol=x;render();};
@@ -425,8 +491,11 @@ async function render(){
       if(ui.days===90)ui.days=30;
       $("controls").append(symbolControl(watch.entries,changeSymbol),windowControl([7,14,30],changeDays));
       if(!ui.symbol){target.append(el("p","Watchlist chưa có mã đang bật."));return;}
-      const result=await api("analyst",{symbol:ui.symbol,days:ui.days,as_of:meta.now});
-      if(current===ui.request)target.append(...analyst(result));
+      const [result,coverage]=await Promise.all([
+        api("analyst",{symbol:ui.symbol,days:ui.days,as_of:meta.now}),
+        api("analyst",{coverage:"1",days:ui.days,as_of:meta.now}),
+      ]);
+      if(current===ui.request)target.append(...analyst(result,coverage));
     }
     if(screen==="financial"){
       if(ui.days===90)ui.days=30;

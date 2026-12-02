@@ -38,7 +38,8 @@ class TelegramClient:
         else:
             body, content_type = json.dumps(payload).encode("utf-8"), "application/json"
         connection = http.client.HTTPSConnection(
-            HOST, timeout=self._timeout, context=ssl.create_default_context(),
+            HOST, timeout=min(self._timeout, 2) if method == "answerCallbackQuery" else self._timeout,
+            context=ssl.create_default_context(),
         )
         try:
             connection.request(
@@ -78,7 +79,7 @@ class TelegramClient:
                 delay = parameters.get("retry_after") if isinstance(parameters, dict) else None
                 if type(delay) is not int or delay <= 0:
                     delay = None
-                if attempt == 0 and delay is not None and delay <= MAX_RETRY_DELAY:
+                if method != "answerCallbackQuery" and attempt == 0 and delay is not None and delay <= MAX_RETRY_DELAY:
                     time.sleep(delay)
                     continue
                 raise TelegramError("RATE_LIMITED", retry_after=delay)
@@ -113,7 +114,7 @@ class TelegramClient:
         return sorted(ids)
 
     def get_updates(self, offset=None):
-        payload = {"limit": 25, "timeout": 0, "allowed_updates": ["message"]}
+        payload = {"limit": 25, "timeout": 0, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = offset
         result = self._call("getUpdates", payload)
@@ -123,19 +124,38 @@ class TelegramClient:
         logger.debug("GET_UPDATES_OK count=%d offset=%s", len(result), payload.get("offset"))
         return result
 
-    def send_message(self, chat_id: int, text: str, *, parse_mode: str | None = None) -> None:
+    def set_private_commands(self, chat_id, commands):
+        if type(chat_id) is not int or chat_id <= 0:
+            raise ValueError("Private chat required")
+        if self._call("setMyCommands", {"scope": {"type": "chat", "chat_id": chat_id},
+                                       "commands": commands}) is not True:
+            raise TelegramError("INVALID_RESPONSE")
+
+    def answer_callback(self, ident, text=None):
+        payload = {"callback_query_id": ident}
+        if text:
+            payload["text"] = text
+        if self._call("answerCallbackQuery", payload) is not True:
+            raise TelegramError("INVALID_RESPONSE")
+
+    def send_message(self, chat_id: int, text: str, *, parse_mode: str | None = None, reply_markup=None) -> None:
         payload = {"chat_id": chat_id, "text": text}
         if parse_mode is not None:
             payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         result = self._call("sendMessage", payload)
         if not isinstance(result, dict) or type(result.get("message_id")) is not int:
             raise TelegramError("INVALID_RESPONSE", uncertain=True)
         logger.debug("SEND_MESSAGE_OK chat_id=%s message_id=%s", chat_id, result.get("message_id"))
 
-    def send_photo(self, chat_id: int, png: bytes, caption: str) -> None:
+    def send_photo(self, chat_id: int, png: bytes, caption: str, *, reply_markup=None) -> None:
         boundary = uuid4().hex
         parts = []
-        for name, value in (("chat_id", str(chat_id)), ("caption", caption), ("parse_mode", "HTML")):
+        fields = [("chat_id", str(chat_id)), ("caption", caption), ("parse_mode", "HTML")]
+        if reply_markup is not None:
+            fields.append(("reply_markup", json.dumps(reply_markup)))
+        for name, value in fields:
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
                          .encode("ascii") + value.encode("utf-8") + b"\r\n")
         parts.append(

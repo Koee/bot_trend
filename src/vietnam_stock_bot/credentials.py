@@ -14,7 +14,11 @@ SERVICE = "VietnamStockAIBot/DNSE"
 ACCOUNT = "OpenAPI"
 GEMINI_SERVICE = "VietnamStockAIBot/Gemini"
 GEMINI_ACCOUNT = "DeveloperAPI"
-GEMINI_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}", re.ASCII)
+# Google also issues authorization keys with a literal "AQ." prefix.
+GEMINI_KEY_PATTERN = re.compile(r"(?:[A-Za-z0-9_-]{1,256}|AQ\.[A-Za-z0-9_-]{1,253})", re.ASCII)
+GEMINI_ENV_PATH = PROJECT_ROOT / ".env"
+GEMINI_SOURCE_VARIABLE = "GEMINI_CREDENTIALS_SOURCE"
+GEMINI_KEY_VARIABLE = "GEMINI_API_KEY"
 
 
 class CredentialStorageError(RuntimeError):
@@ -60,10 +64,28 @@ def save_gemini_key(value: str) -> None:
         raise ValueError("GEMINI_KEYRING_WRITE_FAILED") from None
 
 
-def load_gemini_key() -> str:
-    source = os.getenv("GEMINI_CREDENTIALS_SOURCE", "env")
+def _gemini_dotenv(name: str) -> str | None:
+    try:
+        return read_env(GEMINI_ENV_PATH, {name}).get(name)
+    except CredentialConfigurationError:
+        raise ValueError("GEMINI_DOTENV_INVALID") from None
+
+
+def gemini_credentials_source() -> str:
+    # Runtime TOML supplies defaults in the process before the resolver runs.
+    source = os.getenv(GEMINI_SOURCE_VARIABLE)
+    if not source or not source.strip():
+        source = _gemini_dotenv(GEMINI_SOURCE_VARIABLE)
+    return source.strip() if source and source.strip() else "env"
+
+
+def load_gemini_key(*, source: str | None = None) -> str:
+    source = gemini_credentials_source() if source is None else source
     if source == "env":
-        return os.getenv("GEMINI_API_KEY", "")
+        value = os.getenv(GEMINI_KEY_VARIABLE)
+        if value and value.strip():
+            return value
+        return _gemini_dotenv(GEMINI_KEY_VARIABLE) or ""
     if source != "keyring":
         raise ValueError("GEMINI_CREDENTIALS_SOURCE_INVALID")
     try:

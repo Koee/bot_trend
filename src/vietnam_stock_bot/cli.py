@@ -1,6 +1,7 @@
 ﻿"""Import normalized historical bars from a local provider export."""
 
 import argparse
+import csv
 import json
 import sqlite3
 import sys
@@ -82,10 +83,24 @@ def main() -> int:
     parser.add_argument("--start", required=True, type=date.fromisoformat)
     parser.add_argument("--end", required=True, type=date.fromisoformat)
     parser.add_argument(
-        "--sessions", type=Path, help="Optional authoritative session dates, one per line"
+        "--sessions", type=Path, help="Session-date list for JSON or authoritative session-hours CSV for CSV input"
     )
+    parser.add_argument("--metadata", type=Path, help="Required provenance and usage rights JSON for CSV input")
     args = parser.parse_args()
     try:
+        if args.input.suffix.lower() == ".csv":
+            from .history_csv import stage_csv
+
+            if args.metadata is None or args.sessions is None:
+                raise ValueError("CSV input requires --metadata and --sessions")
+            result, digest = stage_csv(
+                args.db, args.input, args.metadata, args.sessions, symbol=args.symbol, exchange=args.exchange,
+                start=args.start, end=args.end,
+            )
+            print(json.dumps(asdict(result) | {"status": "UNVERIFIED", "manifest": digest}, default=str))
+            return 0
+        if args.metadata is not None:
+            raise ValueError("--metadata is only supported for CSV input")
         provider = LocalExport(args.input)
         sessions = None
         if args.sessions is not None:
@@ -104,7 +119,7 @@ def main() -> int:
             price_basis=provider.price_basis,
             expected_sessions=sessions,
         )
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, csv.Error) as error:
         parser.exit(1, f"Import failed: {error}\n")
 
     summary = asdict(result)

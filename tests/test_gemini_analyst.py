@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from vietnam_stock_bot import credentials, runtime_config
 from vietnam_stock_bot.reports import analyst, gemini_analyst as ai, openai_analyst
 from vietnam_stock_bot.settings import PROJECT_ROOT
 
@@ -14,11 +15,13 @@ FACT = {"id": "F0", "symbol": "HPG", "code": "revenue", "value": "2",
 
 
 @pytest.fixture
-def path(monkeypatch):
+def path(monkeypatch, tmp_path):
+    monkeypatch.setattr(credentials, "GEMINI_ENV_PATH", tmp_path / ".env")
     for name, value in {
         "AI_ENABLED": "true", "AI_PROVIDER": "gemini", "AI_FREE_ONLY": "true",
         "AI_ALLOW_PAID": "false", "AI_WEB_SEARCH_ENABLED": "false", "GEMINI_MODEL": ai.MODEL,
         "GEMINI_FREE_TIER_CONFIRMED": "true", "GEMINI_API_KEY": "fake-key",
+        "GEMINI_CREDENTIALS_SOURCE": "env",
         "GEMINI_DAILY_REQUEST_LIMIT": "1", "AI_MAX_OUTPUT_TOKENS": "1024", "AI_TIMEOUT_SECONDS": "18",
     }.items():
         monkeypatch.setenv(name, value)
@@ -62,12 +65,17 @@ def test_request_cache_and_quota(path, monkeypatch):
     ("AI_ALLOW_PAID", "true", "POLICY"), ("AI_FREE_ONLY", "false", "POLICY"),
     ("AI_WEB_SEARCH_ENABLED", "true", "POLICY"), ("GEMINI_MODEL", "not-in-list", "ALLOWLIST"),
     ("GEMINI_API_KEY", "", "KEY_MISSING"),
+    ("GEMINI_API_KEY", '"AQ.fixture"', "KEY_INVALID"),
+    ("GEMINI_API_KEY", "AQ.fixture\r\ninvalid", "KEY_INVALID"),
+    ("GEMINI_API_KEY", "unexpected.dot", "KEY_INVALID"),
 ])
 def test_free_policy(path, monkeypatch, name, value, error):
     monkeypatch.setenv(name, value)
     monkeypatch.setattr(ai, "_post", lambda *args: pytest.fail("network"))
     with pytest.raises(ValueError, match=error):
         ai.analyze(path, [FACT], NOW, approved=True)
+    if name == "GEMINI_API_KEY":
+        assert ai.status(path, NOW)["credential_status"] == f"GEMINI_API_{error}"
     assert not path.exists()
 
 
@@ -90,7 +98,7 @@ def test_invalid_or_ungrounded_output(path, monkeypatch, payload):
     assert ai.cached_selection(path, [FACT], NOW) is None
 
 
-@pytest.mark.parametrize("status", [401, 403, 429, None])
+@pytest.mark.parametrize("status", [400, 401, 403, 429, None])
 def test_http_errors_and_timeout(path, monkeypatch, status):
     calls = []
 
@@ -141,3 +149,73 @@ def test_broken_ledger_never_calls_provider_and_allows_local_fallback(path, monk
     assert ai.status(path, NOW)["connection"] == "LEDGER_UNAVAILABLE"
     with pytest.raises(ai.sqlite3.Error):
         ai.analyze(path, [FACT], NOW, approved=True)
+
+
+def test_connection_probe_is_fresh_synthetic_and_uses_same_quota(path, monkeypatch):
+    def post(model, body, key, timeout):
+        request = json.loads(body)
+        assert json.loads(request["contents"][0]["parts"][0]["text"]) == [
+            {"id": "F0", "code": "synthetic_count", "value": 2}]
+        assert "HPG" not in str(request) and "DNSE" not in str(request)
+        result = {"evidence_id": "F0", "message": ai.PROBE_TEXT}
+        return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(result)}]}}],
+                "usageMetadata": {"totalTokenCount": 10}}
+
+    monkeypatch.setattr(ai, "_post", post)
+    result = ai.connection_test(path, NOW, approved=True)
+    assert result["vietnamese"] == result["structured_output"] == "PASS"
+    assert result["quota"]["tokens_today"] == 10 and result["quota"]["quota_remaining"] == 0
+    assert result["quota"]["last_verified_connection"]
+    assert result["quota"]["last_successful_analysis"] is None
+    assert result["quota"]["quota_reset_vietnam"].endswith("15:00:00+07:00")
+    with pytest.raises(ValueError, match="QUOTA_EXCEEDED"):
+        ai.analyze(path, [FACT], NOW, approved=True)
+
+
+@pytest.mark.parametrize("process_key", ["", " \t", "process-fixture-key", "AQ.process-fixture-key"])
+def test_cli_uses_shared_gemini_credentials_from_another_directory(
+    path, tmp_path, monkeypatch, capsys, process_key,
+):
+    env_path = credentials.GEMINI_ENV_PATH
+    contents = 'export GEMINI_API_KEY="AQ.dotenv-fixture-key" # note\nGEMINI_CREDENTIALS_SOURCE=env\n'
+    env_path.write_text(contents, encoding="utf-8-sig")
+    runtime_path = tmp_path / "runtime.toml"
+    runtime_path.write_text('[environment]\nGEMINI_CREDENTIALS_SOURCE = "env"\n', encoding="utf-8")
+    monkeypatch.setattr(runtime_config, "RUNTIME_PATH", runtime_path)
+    monkeypatch.setenv("GEMINI_API_KEY", process_key)
+    monkeypatch.setenv("GEMINI_CREDENTIALS_SOURCE", " ")
+    workdir = tmp_path / "other"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    settings = SimpleNamespace(database=path)
+    monkeypatch.setattr(analyst, "load_settings", lambda: settings)
+    monkeypatch.setattr(analyst, "usage_path", lambda _: path)
+    monkeypatch.setattr(analyst, "list_watchlist", lambda _: (None, []))
+
+    def post(model, body, key, timeout):
+        assert key == (process_key if process_key.strip() else "AQ.dotenv-fixture-key")
+        result = {"evidence_id": "F0", "message": ai.PROBE_TEXT}
+        return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(result)}]}}]}
+
+    monkeypatch.setattr(ai, "_post", post)
+    assert analyst.main(["usage"]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["key_configured"] is True
+    assert "fixture-key" not in output
+    assert analyst.main(["gemini-check", "--approved-free"]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["quota"]["attempts_today"] == 1
+    assert "fixture-key" not in output
+    assert env_path.read_text(encoding="utf-8-sig") == contents
+
+
+@pytest.mark.parametrize("output", [
+    {"evidence_id": "F8", "message": ai.PROBE_TEXT},
+    {"evidence_id": "F0", "message": "Connection OK"},
+])
+def test_probe_rejects_incorrect_evidence_or_language(path, monkeypatch, output):
+    monkeypatch.setattr(ai, "_post", lambda *_: {
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(output)}]}}],
+    })
+    with pytest.raises(ValueError, match="INVALID_OR_UNGROUNDED"):
+        ai.connection_test(path, NOW, approved=True)

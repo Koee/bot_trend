@@ -32,6 +32,14 @@ SECTORS = {
     "automotive": ("joint_venture_profit", "dividends"),
     "building_materials": ("materials_cost", "output_volume"),
 }
+REPORTED_BANKING = {
+    "nim_period": "nim",
+    "npl": "npl_ratio",
+    "llr": "provision_coverage",
+    "credit_growth": "credit_growth_reported",
+    "roe_period": "roe",
+    "roa_period": "roa",
+}
 
 
 class AnalysisProvider(Protocol):
@@ -46,7 +54,8 @@ def report_view(documents, *, symbol, exchange, sector, as_of, days, technical=N
     documents = sorted(
         (doc for doc in documents if (doc["symbol"], doc["exchange"]) == (symbol, exchange)
          and doc["status"] in expected_mode and datetime.fromisoformat(doc["published_at"]) <= as_of),
-        key=lambda doc: (doc["period_end"], datetime.fromisoformat(doc["published_at"]),
+        key=lambda doc: (doc["period_end"], doc["status"] in {"EXTRACTED", "MOCK"},
+                         datetime.fromisoformat(doc["published_at"]),
                          datetime.fromisoformat(doc["retrieved_at"]), doc["hash"]), reverse=True,
     )
     recent = [doc for doc in documents if start <= datetime.fromisoformat(
@@ -59,13 +68,16 @@ def report_view(documents, *, symbol, exchange, sector, as_of, days, technical=N
     for doc in latest.values():
         values = doc["metrics"]
         codes = (*COMMON, *SECTORS.get(sector, ()))
+        if sector == "banking" and not mock:
+            codes += ("credit_cost",)
         for code in codes:
             if code not in RATIOS:
                 item = values.get(code)
             else:
                 left, right = (values.get(key) for key in RATIOS[code])
-                item = None
-                if left and right and left["unit"] == right["unit"] == "VND" and Decimal(right["value"]) > 0:
+                reported = values.get(REPORTED_BANKING.get(code, code))
+                item = reported if reported and reported["unit"] == "%" else None
+                if item is None and left and right and left["unit"] == right["unit"] == "VND" and Decimal(right["value"]) > 0:
                     ratio = Decimal(left["value"]) / Decimal(right["value"])
                     if code == "credit_growth":
                         ratio -= 1

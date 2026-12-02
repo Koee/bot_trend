@@ -6,13 +6,37 @@ from uuid import uuid4
 import pytest
 
 from vietnam_stock_bot.reports import openai_analyst as ai
-from vietnam_stock_bot.reports.analyst import KEYWORDS, answer, news_items, research_plan, research_priority
+from vietnam_stock_bot.reports.analyst import KEYWORDS, answer, news_items, news_state, research_plan, research_priority
+from vietnam_stock_bot.reports.market_context import market_context
 from vietnam_stock_bot.settings import WatchEntry
 from vietnam_stock_bot.reports.valuation import valuation
 from vietnam_stock_bot.settings import PROJECT_ROOT
 
 NOW=datetime.fromisoformat("2026-11-27T14:00:00+07:00")
 REF="https://example.invalid/published"
+
+
+def test_news_status_separates_access_parse_and_catalog():
+    source = {"symbol": "HPG", "kind": "news", "permission": "personal_noncommercial"}
+    assert news_state("FPT", 0, [], [source])["status"] == "SOURCE_NOT_CONFIGURED"
+    assert news_state("HPG", 0, [], [source | {"permission": "pending"}])["status"] == "SOURCE_PERMISSION_PENDING"
+    assert news_state("HPG", 0, [], [source])["status"] == "NO_RECENT_NEWS"
+    for reason, expected in (
+        ("SOURCE_TLS_ERROR", "SOURCE_TLS_ERROR"),
+        ("SOURCE_DNS_ERROR", "SOURCE_TRANSPORT_ERROR"),
+        ("SOURCE_DOCUMENT_IDENTITY_UNVERIFIED", "PARSER_ERROR"),
+        ("SOURCE_HTTP_403", "SOURCE_PERMISSION_PENDING"),
+    ):
+        assert news_state("HPG", 0, [{"status": "FAILED", "reason": reason}], [source])["status"] == expected
+
+
+def test_market_context_session_waits_for_publication_and_expires():
+    def index(as_of):
+        return next(row for row in market_context(datetime.fromisoformat(as_of))["rows"] if row["code"] == "VN-Index")
+
+    assert "value" not in index("2026-11-27T16:34:02+07:00")
+    assert index("2026-11-28T10:00:00+07:00")["status"] == "OFFICIAL_SESSION_SNAPSHOT"
+    assert index("2026-11-30T16:00:00+07:00")["status"] == "HISTORICAL_SESSION_SNAPSHOT"
 
 
 def fact(code,value,**overrides):
@@ -55,7 +79,9 @@ def test_news_windows_and_deduplication():
 def test_questions_admit_missing_valuation_and_distinguish_scenarios():
     base = {"symbol": "FPT", "as_of": NOW.isoformat(), "valuation": valuation([], NOW, "FPT"), "news": []}
     priced = answer(base, "P/E hiện tại của FPT so với lịch sử?")
-    assert len(priced["facts"]) == 9 and all("INSUFFICIENT_DATA" in line for line in priced["facts"])
+    assert len(priced["facts"]) == 3
+    assert any("Thiếu giá thị trường" in line for line in priced["facts"])
+    assert any("Thiếu kỳ hoặc chuỗi so sánh" in line for line in priced["facts"])
     assert "Chưa đủ dữ liệu giá" in answer(base, "Tại sao FPT đang rung lắc?")["scenarios"][0]
     steel = answer(base | {"symbol": "HPG"}, "Rủi ro từ giá thép và nguyên liệu?")
     assert steel["scenarios"][0].startswith("Nếu") and steel["references"] == []

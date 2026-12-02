@@ -5,18 +5,32 @@ from datetime import datetime
 from uuid import uuid4
 
 import pytest
+from io import BytesIO
 
 from vietnam_stock_bot.dashboard_data import Dashboard
 from vietnam_stock_bot.reports.cli import fixture_reports
-from vietnam_stock_bot.reports.documents import catalog, discover, extract, fetch, read, store
+from vietnam_stock_bot.reports.documents import catalog, discover, document_limit, extract, fetch, read, read_bounded, store
 from vietnam_stock_bot.reports.financial import report_view
 from vietnam_stock_bot.settings import PROJECT_ROOT, load_settings
 
 NOW = datetime.fromisoformat("2026-11-27T14:00:00+07:00")
 
 
-def test_sources_block_unreviewed_and_public_html_normalizes():
-    fpt, hpg, acb = catalog()[:3]
+def test_pdf_override_and_bounded_read():
+    hpg = next(row for row in catalog() if row["symbol"] == "HPG" and row["format"] == "pdf")
+    assert document_limit(hpg) == 24_000_000
+    assert read_bounded(BytesIO(b"x" * 70_000), 70_000) == b"x" * 70_000
+    with pytest.raises(ValueError, match="DOCUMENT_SIZE_INVALID"):
+        read_bounded(BytesIO(b"x" * 70_001), 70_000)
+    with pytest.raises(ValueError, match="DOCUMENT_LIMIT_INVALID"):
+        document_limit(hpg | {"max_bytes": 25_000_000})
+
+
+def test_sources_block_unreviewed_and_public_html_normalizes(monkeypatch):
+    fpt = next(item for item in catalog() if item["symbol"] == "FPT" and item["kind"] == "earnings")
+    acb = next(item for item in catalog() if item["symbol"] == "ACB" and item["kind"] == "source_index")
+    monkeypatch.setattr("vietnam_stock_bot.reports.documents.build_opener",
+                       lambda *_: pytest.fail("Permission gate must run before HTTP setup"))
     with pytest.raises(ValueError, match="SOURCE_PERMISSION_BLOCKED"):
         fetch(acb)
     data = ("<p>FPT ghi nhận doanh thu 123.456 tỷ đồng, lợi nhuận trước thuế 5.000 tỷ đồng, lần lượt</p>"

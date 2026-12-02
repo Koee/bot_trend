@@ -139,7 +139,7 @@ def replay(
             recorded_close = True
             seen_closes.add(item.key)
             benchmark_closes[item.key] = bar.close_vnd
-            point = technical_points(trailing)[-1]
+            point = technical_points(trailing, include_extended=False)[-1]
             signal = evaluate(point, volume_confirmation=volume_confirmation)
             chart.append({"instrument": item.key, "session": day.isoformat(), "status": "MOCK",
                           **_chart_point(point)})

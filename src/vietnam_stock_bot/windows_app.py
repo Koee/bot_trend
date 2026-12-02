@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -118,8 +119,22 @@ def _news_worker(settings, should_stop):
 
     while not should_stop():
         _, entries = list_watchlist(settings)
-        result = collect_and_store(settings, entries, datetime.now(timezone.utc), 7, should_stop=should_stop)
-        print(f"Đã kiểm tra {len(result['documents'])} mục trong danh mục tin công khai", flush=True)
+        started = datetime.now(timezone.utc)
+        try:
+            collected = collect_and_store(settings, entries, started, 7, should_stop=should_stop)
+            documents = collected["documents"]
+            failures = [doc["reason"] for doc in documents if doc["status"] == "FAILED"]
+            failures.extend(collected["cooldown_errors"])
+            added = sum(doc.get("inserted", False) and doc["status"] == "EXTRACTED" for doc in documents)
+            state = "PARTIAL_ERROR" if failures and added else "COLLECTOR_ERROR" if failures else "NEW_DATA" if added else "NO_NEW_DATA"
+            result = {"status": state, "checked": len(documents), "new": added, "errors": failures}
+        except (ValueError, OSError, sqlite3.Error):
+            result = {"status": "COLLECTOR_ERROR", "errors": ["LOCAL_COLLECTOR_ERROR"]}
+        result.update(started_at=started.isoformat(), finished_at=datetime.now(timezone.utc).isoformat())
+        temporary = BASE / "news-collector-status.tmp"
+        temporary.write_text(json.dumps(result), encoding="utf-8")
+        temporary.replace(BASE / "news-collector-status.json")
+        print(json.dumps(result), flush=True)
         _wait_until_stopped(should_stop, 6 * 3600)
 
 

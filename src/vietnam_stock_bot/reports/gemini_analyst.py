@@ -11,7 +11,7 @@ from datetime import datetime, time as wall_time, timedelta
 from zoneinfo import ZoneInfo
 
 from .openai_analyst import _limits, public_numeric_facts, schema, validate_selection
-from ..credentials import GEMINI_KEY_PATTERN, load_gemini_key
+from ..credentials import GEMINI_KEY_PATTERN, gemini_credentials_source, load_gemini_key
 from ..history import MARKET_TZ
 
 HOST = "generativelanguage.googleapis.com"
@@ -39,7 +39,7 @@ def _configuration():
     if not raw_limit.isascii() or not raw_limit.isdecimal() or len(raw_limit) > 4:
         raise ValueError("GEMINI_QUOTA_INVALID")
     limit = int(raw_limit)
-    if not 1 <= limit <= 1000:
+    if not 1 <= limit <= 5:
         raise ValueError("GEMINI_QUOTA_INVALID")
     try:
         cap, timeout = _limits({
@@ -104,9 +104,10 @@ def status(path, now):
         rows = _read(path, "SELECT state, usage, result IS NOT NULL FROM gemini_calls WHERE day=? ORDER BY id",
                      (_day(now),))
         latest = _read(path, "SELECT completed_at FROM gemini_calls WHERE result IS NOT NULL ORDER BY id DESC LIMIT 1")
+        verified = _read(path, "SELECT completed_at FROM gemini_calls WHERE state='OK' AND completed_at IS NOT NULL ORDER BY id DESC LIMIT 1")
         hits = _read(path, "SELECT hits FROM gemini_cache_hits WHERE day=?", (_day(now),), table="gemini_cache_hits")
     except sqlite3.Error:
-        rows, latest, hits = [], [], []
+        rows, latest, hits, verified = [], [], [], []
         ledger_available = False
     try:
         model, limit, _, _ = _configuration()
@@ -115,16 +116,31 @@ def status(path, now):
         model, limit, policy = None, None, str(error)
     confirmed = os.getenv("GEMINI_FREE_TIER_CONFIRMED") == "true"
     reset = datetime.combine(now.astimezone(QUOTA_TZ).date() + timedelta(days=1), wall_time(), QUOTA_TZ)
-    source = os.getenv("GEMINI_CREDENTIALS_SOURCE", "env")
+    source = credential_status = key_configured = None
+    try:
+        source = gemini_credentials_source()
+        if source == "env":
+            key = load_gemini_key(source=source)
+            key_configured = bool(GEMINI_KEY_PATTERN.fullmatch(key))
+            credential_status = ("CONFIGURED" if key_configured else
+                                 "GEMINI_API_KEY_INVALID" if key else "GEMINI_API_KEY_MISSING")
+        elif source != "keyring":
+            credential_status = "GEMINI_CREDENTIALS_SOURCE_INVALID"
+    except ValueError as error:
+        credential_status = str(error)
     return {
-        "provider": "gemini", "model": model, "policy": policy,
+        "provider": "gemini", "model": model,
+        "policy": policy if os.getenv("AI_PROVIDER", "gemini") == "gemini" else "GEMINI_NOT_SELECTED",
         "enabled": os.getenv("AI_ENABLED") == "true",
         "credentials_source": source if source in {"env", "keyring"} else "INVALID",
-        "key_configured": bool(os.getenv("GEMINI_API_KEY")) if source == "env" else None,
+        "key_configured": key_configured,
+        "credential_status": credential_status,
         "free_tier": "USER_CONFIRMED" if confirmed else "UNCONFIRMED",
         "connection": rows[-1][0] if rows else "NOT_TESTED_TODAY" if ledger_available else "LEDGER_UNAVAILABLE",
+        "last_verified_connection": verified[0][0] if verified else None,
         "attempts_today": len(rows) if ledger_available else None,
         "quota_remaining": max(0, limit - len(rows)) if ledger_available and limit else None,
+        "rate_limited_today": any(state == "GEMINI_HTTP_429" for state, _, _ in rows),
         "cache_hits_today": (hits[0][0] if hits else 0) if ledger_available else None,
         "quota_reset_pacific": reset.isoformat(), "quota_reset_vietnam": reset.astimezone(MARKET_TZ).isoformat(),
         "tokens_today": sum(json.loads(usage).get("totalTokenCount", 0) for _, usage, _ in rows if usage),
@@ -135,16 +151,27 @@ def status(path, now):
     }
 
 
-def cached_selection(path, facts, now):
+def cached_selection(path, facts, now, *, record_hit=False):
     if not facts or os.getenv("AI_ENABLED") != "true":
         return None
     try:
         digest, _, ids = _request(facts)
         rows = _read(path, "SELECT result FROM gemini_calls WHERE day=? AND cache_key=? AND result IS NOT NULL",
                      (_day(now), digest))
-        return validate_selection(json.loads(rows[0][0]), ids) if rows else None
+        if not rows:
+            return None
+        selection = validate_selection(json.loads(rows[0][0]), ids)
+        if record_hit:
+            with closing(sqlite3.connect(path)) as db, db:
+                _count_hit(db, _day(now))
+        return selection
     except (ValueError, TypeError, KeyError, sqlite3.Error):
         return None
+
+
+def _count_hit(db, day):
+    db.execute(HIT_TABLE)
+    db.execute("INSERT INTO gemini_cache_hits VALUES(?,1) ON CONFLICT(day) DO UPDATE SET hits=hits+1", (day,))
 
 
 def _post(model, body, key, timeout):
@@ -175,11 +202,21 @@ def connection_test(path, now, *, approved=False):
     result = _analyze(path, [], now, approved=approved, probe=True)
     return {**result, "authentication": "ACCEPTED", "model": MODEL, "http_status": 200,
             "structured_output": "PASS", "vietnamese": "PASS", "evidence": "PASS",
+            "token_usage_status": "PASS" if "totalTokenCount" in result["usage"] else "NOT_REPORTED",
             "quota": status(path, now)}
 
 
 def analyze(path, facts, now, *, approved=False):
     return _analyze(path, facts, now, approved=approved, probe=False)
+
+
+def _runtime_key():
+    key = load_gemini_key()
+    if not key:
+        raise ValueError("GEMINI_API_KEY_MISSING")
+    if not GEMINI_KEY_PATTERN.fullmatch(key):
+        raise ValueError("GEMINI_API_KEY_INVALID")
+    return key
 
 
 def _analyze(path, facts, now, *, approved, probe):
@@ -189,19 +226,20 @@ def _analyze(path, facts, now, *, approved, probe):
         raise ValueError("GEMINI_DISABLED_OR_FREE_TIER_NOT_CONFIRMED")
     model, limit, _, timeout = _configuration()
     digest, body, ids = _request(facts, probe=probe)
+    key = _runtime_key() if not path.exists() else None
     path.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     for attempt in range(2):
         try:
             day = _day(now + timedelta(seconds=time.monotonic() - started))
-            return _attempt(path, day, limit, digest, ids, model, body, timeout, probe=probe)
+            return _attempt(path, day, limit, digest, ids, model, body, timeout, key=key, probe=probe)
         except ValueError as error:
             if attempt or str(error) != "GEMINI_HTTP_503":
                 raise
             time.sleep(1)
 
 
-def _attempt(path, day, limit, digest, ids, model, body, timeout, *, probe):
+def _attempt(path, day, limit, digest, ids, model, body, timeout, *, key, probe):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute(TABLE)
         db.execute(HIT_TABLE)
@@ -211,8 +249,7 @@ def _attempt(path, day, limit, digest, ids, model, body, timeout, *, probe):
             (day, digest),
         ).fetchone()
         if existing and existing[1]:
-            db.execute("INSERT INTO gemini_cache_hits VALUES(?,1) ON CONFLICT(day) DO UPDATE SET hits=hits+1",
-                       (day,))
+            _count_hit(db, day)
             return {"cached": True, "result": validate_selection(json.loads(existing[1]), ids)}
         if existing and existing[0] == "PENDING":
             raise ValueError("GEMINI_REQUEST_PENDING")
@@ -220,11 +257,7 @@ def _attempt(path, day, limit, digest, ids, model, body, timeout, *, probe):
             raise ValueError("GEMINI_RATE_LIMITED_FOR_DAY")
         if db.execute("SELECT count(*) FROM gemini_calls WHERE day=?", (day,)).fetchone()[0] >= limit:
             raise ValueError("GEMINI_DAILY_QUOTA_EXCEEDED")
-        key = load_gemini_key()
-        if not key:
-            raise ValueError("GEMINI_API_KEY_MISSING")
-        if not GEMINI_KEY_PATTERN.fullmatch(key):
-            raise ValueError("GEMINI_API_KEY_INVALID")
+        key = key or _runtime_key()
         call_id = db.execute("INSERT INTO gemini_calls(day,cache_key,state) VALUES(?,?,'PENDING')",
                              (day, digest)).lastrowid
     usage = {}

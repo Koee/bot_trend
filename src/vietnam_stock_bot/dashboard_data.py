@@ -184,12 +184,22 @@ class Dashboard:
         return view | {"telegram_preview": telegram_preview(entries, view, now)}
 
     def analyst(self, query):
-        from .reports.analyst import answer, company, preview, research_priority
+        from .reports.analyst import answer, company, coverage_rows, evaluation_lines, research_priority
+        from .notifications.formatter import Notice, format_html_notice
 
         now = self.as_of(query)
         days = int(query.get("days", 7))
         if days not in (7, 14, 30):
             raise ValueError("Cửa sổ tin hỗ trợ 7, 14 hoặc 30 ngày")
+        if query.get("coverage") == "1":
+            return {"rows":coverage_rows(self.settings,now,days)}
+        if query.get("opportunity") == "1":
+            from .reports.opportunity import rank_opportunities, watchlist_candidates
+
+            _, entries = list_watchlist(self.settings)
+            return rank_opportunities(watchlist_candidates(
+                company(self.settings, entry.symbol, now, days) for entry in entries if entry.enabled
+            ))
         if query.get("research") == "1":
             _, entries = list_watchlist(self.settings)
             return {"rows": research_priority([company(self.settings, entry.symbol, now, days)
@@ -197,8 +207,8 @@ class Dashboard:
         view = company(self.settings, query.get("symbol"), now, days)
         if "question" in query:
             return answer(view, query["question"])
-        _, entries = list_watchlist(self.settings)
-        return view | {"telegram_preview": preview(entries, [view], now)}
+        return view | {"telegram_preview": format_html_notice(
+            Notice("assistant_reply","Công bố doanh nghiệp",now,"LOCAL","\n".join(evaluation_lines(view))))}
 
 
 def mock_report(report):

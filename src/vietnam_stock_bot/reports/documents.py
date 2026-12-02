@@ -25,7 +25,8 @@ from ..settings import PROJECT_ROOT
 CATALOG = PROJECT_ROOT / "config/report-sources.json"
 AGENT = "BotTrendResearch"
 LIMIT = 12_000_000
-UNITS = {"VND": 1, "million_VND": 10**6, "billion_VND": 10**9,
+MAX_PDF_BYTES = 24_000_000
+UNITS = {"VND": 1, "million_VND": 10**6, "billion_VND": 10**9, "shares": 1, "VND/share": 1,
          "tonnes": 1, "million_tonnes": 10**6, "%": 1}
 SCHEMA = """CREATE TABLE IF NOT EXISTS disclosures(
     symbol TEXT NOT NULL, exchange TEXT NOT NULL, mode TEXT NOT NULL,
@@ -40,6 +41,26 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def document_limit(source):
+    limit = source.get("max_bytes", LIMIT)
+    ceiling = MAX_PDF_BYTES if source["format"] == "pdf" else LIMIT
+    if type(limit) is not int or not 0 < limit <= ceiling:
+        raise ValueError("DOCUMENT_LIMIT_INVALID")
+    return limit
+
+
+def read_bounded(stream, limit):
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = stream.read(min(65_536, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if not 0 < len(data) <= limit:
+        raise ValueError("DOCUMENT_SIZE_INVALID")
+    return bytes(data)
+
+
 def fetch(source):
     url = source["url"]
     parsed = urlsplit(url)
@@ -47,16 +68,18 @@ def fetch(source):
             or parsed.username or parsed.password or parsed.port is not None
             or parsed.hostname not in {"fpt.com", "www.hoaphat.com.vn", "file.hoaphat.com.vn", "acb.com.vn"}):
         raise ValueError("SOURCE_PERMISSION_BLOCKED")
+    limit = document_limit(source)
     opener = build_opener(NoRedirect())
 
-    def read(target):
+    def read(target, max_bytes):
         for attempt in range(2):
             time.sleep(1)
             try:
                 with opener.open(Request(target, headers={"User-Agent": AGENT}), timeout=12) as response:
-                    data = response.read(LIMIT + 1)
-                    if not data or len(data) > LIMIT:
+                    declared = response.headers.get("Content-Length", "")
+                    if declared.isdecimal() and int(declared) > max_bytes:
                         raise ValueError("DOCUMENT_SIZE_INVALID")
+                    data = read_bounded(response, max_bytes)
                     return data, response.headers.get_content_type()
             except HTTPError as error:
                 if attempt == 0 and error.code in (500, 502, 503, 504):
@@ -74,7 +97,7 @@ def fetch(source):
 
     robots = RobotFileParser()
     try:
-        rules, _ = read(f"https://{parsed.netloc}/robots.txt")
+        rules, _ = read(f"https://{parsed.netloc}/robots.txt", LIMIT)
         robots.parse(rules.decode("utf-8", errors="replace").splitlines())
     except ValueError as error:
         if str(error) != "SOURCE_HTTP_404":
@@ -99,9 +122,9 @@ def fetch(source):
             raise ValueError(reason) from None
         data, media = result.stdout, "text/html"
     else:
-        data, media = read(url)
+        data, media = read(url, limit)
     expected = "application/pdf" if source["format"] == "pdf" else "text/html"
-    if media != expected or not 0 < len(data) <= LIMIT:
+    if media != expected or not 0 < len(data) <= limit:
         raise ValueError("DOCUMENT_TYPE_INVALID")
     logging.getLogger(__name__).info("Collected %s document from %s", source["symbol"], parsed.hostname)
     return data
@@ -200,6 +223,7 @@ def extract(source, data, now, *, mock=False):
     ):
         raise ValueError("SOURCE_DOCUMENT_IDENTITY_UNVERIFIED")
     metrics = {}
+    field_errors = {}
     for code, spec in source.get("fields", {}).items():
         matches = []
         for section, content in sections:
@@ -208,9 +232,13 @@ def extract(source, data, now, *, mock=False):
             for match in re.finditer(spec["pattern"], " ".join(content.split()), re.IGNORECASE):
                 matches.append((section, match.group(1)))
         if len(matches) != 1:
+            field_errors[code] = "AMBIGUOUS_FIELD" if matches else "MISSING_FIELD"
             continue
         section, token = matches[0]
+        if token.startswith("(") and token.endswith(")"):
+            token = "-" + token[1:-1]
         if not re.fullmatch(r"-?(?:[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?:,[0-9]+)?", token):
+            field_errors[code] = "INVALID_NUMBER"
             continue
         unit = spec["unit"]
         value = Decimal(token.replace(".", "").replace(",", ".")) * UNITS[unit]
@@ -218,15 +246,19 @@ def extract(source, data, now, *, mock=False):
         metrics[code] = {"value": str(value), "unit": normalized_unit, "source_unit": unit,
                          "status": "MOCK" if mock else "EXTRACTED",
                          "locator": f"{section} · {spec['label']}", "source": source["url"]}
+        if "period_type" in spec:
+            metrics[code]["period_type"] = spec["period_type"]
     return {
         **{key: source[key] for key in ("symbol", "exchange", "company", "sector", "url", "kind", "scope", "currency",
                                         "period_start", "period_end", "title")},
         "attribution": source.get("attribution"),
+        "permission": source.get("permission"),
         "published_at": publication.isoformat(), "publication_precision": "date" if len(published) == 10 else "timestamp",
         "retrieved_at": now.isoformat(), "hash": hashlib.sha256(data).hexdigest(),
         "status": "MOCK" if mock else "EXTRACTED" if metrics or source["kind"] == "news" else "UNVERIFIED",
-        "metrics": metrics,
-        **{key: source[key] for key in ("summary", "impact", "impact_timeframe", "evidence", "syndication_id")
+        "metrics": metrics, "field_errors": field_errors,
+        **{key: source[key] for key in ("summary", "impact", "impact_timeframe", "evidence", "syndication_id",
+                                       "period_type", "basis", "opening_matches_period")
            if key in source},
     }
 
@@ -260,6 +292,8 @@ def read(path, symbol, exchange, as_of, *, mock=False):
     if not path.exists():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='disclosures'").fetchone():
+            return []
         rows = db.execute("SELECT payload FROM disclosures WHERE symbol=? AND exchange=? AND (mode='MOCK')=?",
                           (symbol, exchange, mock))
         results = [json.loads(row[0]) for row in rows]

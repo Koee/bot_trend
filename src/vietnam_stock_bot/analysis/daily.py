@@ -20,10 +20,13 @@ def analyze_mock_d1(
     window_days: int = 7,
     history_lookback_sessions: int = 200,
     source: str = "MOCK",
+    benchmark_closes: Mapping[date, float] | None = None,
 ) -> dict:
     if source not in {"MOCK", "DNSE"}:
         raise ValueError("Unsupported D1 source")
     mode = "MOCK" if source == "MOCK" else "LIVE"
+    if benchmark_closes is not None and mode != "MOCK":
+        raise ValueError("A benchmark requires an independently verified LIVE source")
     valid = "MOCK" if mode == "MOCK" else "VALID"
     as_of = datetime.now(timezone.utc) if as_of is None else as_of
     start, end = reporting_dates(as_of, window_days)
@@ -77,7 +80,7 @@ def analyze_mock_d1(
         return result | {"status": "INCOMPLETE", "reason": "GAP_IN_CLOSED_SESSIONS"}
 
     observations = [by_day[day] for day in expected if day in by_day]
-    points = technical_points(observations)
+    points = technical_points(observations, benchmark_closes=benchmark_closes)
     summary = _window_summary(observations, closed, start)
     if summary["status"] == "MOCK":
         summary["status"] = valid
